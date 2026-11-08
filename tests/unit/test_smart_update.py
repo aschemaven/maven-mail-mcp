@@ -17,13 +17,16 @@
 """Unit tests for smart update logic."""
 
 from datetime import datetime
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from mail_mcp.cli.update_current_month import (
+    RETRY_ATTEMPTS,
     MonthUpdateResult,
     get_current_month,
     get_list_subdir,
     get_previous_month,
+    update_list_with_retries,
 )
 
 
@@ -110,3 +113,52 @@ class TestMonthUpdateResult:
             message="Download failed"
         )
         assert result.action == "error"
+
+
+class TestUpdateListWithRetries:
+    """Tests for the retry wrapper around a single list update."""
+
+    async def test_no_retry_when_first_attempt_succeeds(self):
+        """A successful update runs once and does not wait."""
+        update = AsyncMock(return_value=0)
+        sleep = AsyncMock()
+
+        with patch("mail_mcp.cli.update_current_month.smart_update_list", update), \
+             patch("mail_mcp.cli.update_current_month.asyncio.sleep", sleep):
+            exit_code = await update_list_with_retries(
+                "dev@maven.apache.org", Path("/data"), "dev"
+            )
+
+        assert exit_code == 0
+        assert update.await_count == 1
+        sleep.assert_not_awaited()
+
+    async def test_retries_until_success(self):
+        """A transient failure is retried and the run still reports success."""
+        update = AsyncMock(side_effect=[1, 0])
+        sleep = AsyncMock()
+
+        with patch("mail_mcp.cli.update_current_month.smart_update_list", update), \
+             patch("mail_mcp.cli.update_current_month.asyncio.sleep", sleep):
+            exit_code = await update_list_with_retries(
+                "dev@maven.apache.org", Path("/data"), "dev"
+            )
+
+        assert exit_code == 0
+        assert update.await_count == 2
+        assert sleep.await_count == 1
+
+    async def test_gives_up_after_all_attempts(self):
+        """A persistent failure exhausts the attempts and still reports failure."""
+        update = AsyncMock(return_value=1)
+        sleep = AsyncMock()
+
+        with patch("mail_mcp.cli.update_current_month.smart_update_list", update), \
+             patch("mail_mcp.cli.update_current_month.asyncio.sleep", sleep):
+            exit_code = await update_list_with_retries(
+                "dev@maven.apache.org", Path("/data"), "dev"
+            )
+
+        assert exit_code == 1
+        assert update.await_count == RETRY_ATTEMPTS
+        assert sleep.await_count == RETRY_ATTEMPTS - 1

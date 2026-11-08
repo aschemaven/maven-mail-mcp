@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     # for messages and caches them in Elasticsearch
     resolve_archive_urls: bool = True
 
+    # Staleness check (see mail_mcp/cli/check_staleness.py)
+    # How long the index may carry outstanding messages without anything being
+    # indexed before it counts as stale.
+    staleness_threshold_minutes: int = 90
+
     # Maven JIRA projects configuration
     maven_jira_projects_config: Path = Path("maven-jira-projects.toml")
 

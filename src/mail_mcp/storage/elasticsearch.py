@@ -16,7 +16,7 @@
 
 """Elasticsearch client wrapper for mail archive storage."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import structlog
 from elasticsearch import AsyncElasticsearch, NotFoundError
@@ -436,6 +436,42 @@ class ElasticsearchClient:
         )
 
         return count
+
+    async def max_indexed_at(self, list_name: str) -> datetime | None:
+        """
+        Get the most recent indexing timestamp for a list.
+
+        This reflects when the index was last written to, not how recent the
+        mail itself is, which is what makes it useful for detecting an updater
+        that has stopped doing its job.
+
+        Args:
+            list_name: Mailing list address
+
+        Returns:
+            Most recent indexed_at timestamp (UTC), or None if the index is
+            absent or holds no document with that field
+        """
+        if not self._client:
+            raise RuntimeError("Client not connected. Call connect() first.")
+
+        index_name = get_index_name(settings.elasticsearch_index_prefix, list_name)
+
+        exists = await self._client.indices.exists(index=index_name)
+        if not exists:
+            return None
+
+        result = await self._client.search(
+            index=index_name,
+            size=0,
+            aggs={"last_indexed": {"max": {"field": "indexed_at"}}}
+        )
+        value = result.get("aggregations", {}).get("last_indexed", {}).get("value")
+        if value is None:
+            return None
+
+        # Elasticsearch returns a max over a date field as epoch milliseconds.
+        return datetime.fromtimestamp(value / 1000, tz=UTC)
 
     async def get_month_status(
         self,

@@ -101,7 +101,7 @@ Background service for automatic mbox updates.
 
 Image:: `ghcr.io/support-and-care-labs/mail-mcp:latest`
 Platforms:: linux/amd64, linux/arm64
-Schedule:: Hourly updates of current month's mbox
+Schedule:: Updates of the current month's mbox every 20 minutes
 Function:: Retrieves and re-indexes latest emails automatically
 
 == Docker Compose File

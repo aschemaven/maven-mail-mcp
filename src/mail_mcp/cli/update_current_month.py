@@ -56,6 +56,15 @@ DEFAULT_MAILING_LIST = "dev@maven.apache.org"
 MBOX_API_URL = "https://lists.apache.org/api/mbox.lua"
 USER_AGENT = "mail-mcp-updater/1.0"
 
+# An hourly run often fires moments after the host wakes from sleep, before
+# networking is back. The stats API call, the mbox download and the
+# Elasticsearch connection then fail together and the run exits non-zero even
+# though nothing is actually wrong. Retrying bridges that window. Repeating an
+# update is free: every month is guarded by a count comparison, so an attempt
+# that follows a successful one does no work.
+RETRY_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 60
+
 logger = structlog.get_logger(__name__)
 
 
@@ -345,7 +354,12 @@ async def smart_update_list(
     try:
         stats = await stats_client.get_stats(list_addr)
     except Exception as e:
-        logger.error("stats_fetch_failed", list=list_addr, error=str(e))
+        logger.error(
+            "stats_fetch_failed",
+            list=list_addr,
+            error_type=type(e).__name__,
+            error=str(e)
+        )
         return 1
 
     # Get expected counts
@@ -366,7 +380,11 @@ async def smart_update_list(
     try:
         await es_client.connect()
     except Exception as e:
-        logger.error("elasticsearch_connection_failed", error=str(e))
+        logger.error(
+            "elasticsearch_connection_failed",
+            error_type=type(e).__name__,
+            error=str(e)
+        )
         return 1
 
     results = []
@@ -451,6 +469,45 @@ def get_configured_lists() -> list[str]:
     return [lst.strip() for lst in lists_str.split(",") if lst.strip()]
 
 
+async def update_list_with_retries(
+    list_addr: str,
+    data_dir: Path,
+    list_subdir: str
+) -> int:
+    """
+    Run a smart update for one list, retrying transient failures.
+
+    Args:
+        list_addr: Mailing list address
+        data_dir: Base data directory
+        list_subdir: Subdirectory for this list
+
+    Returns:
+        Exit code (0 if any attempt succeeded, 1 if all attempts failed)
+    """
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        exit_code = await smart_update_list(list_addr, data_dir, list_subdir)
+        if exit_code == 0:
+            return 0
+
+        if attempt < RETRY_ATTEMPTS:
+            logger.warning(
+                "list_update_retrying",
+                list=list_addr,
+                attempt=attempt,
+                attempts=RETRY_ATTEMPTS,
+                delay_seconds=RETRY_DELAY_SECONDS
+            )
+            await asyncio.sleep(RETRY_DELAY_SECONDS)
+
+    logger.error(
+        "list_update_retries_exhausted",
+        list=list_addr,
+        attempts=RETRY_ATTEMPTS
+    )
+    return 1
+
+
 async def update_all_lists(data_dir: Path) -> int:
     """
     Update all configured mailing lists.
@@ -469,7 +526,9 @@ async def update_all_lists(data_dir: Path) -> int:
         list_subdir = get_list_subdir(list_addr)
         logger.info("updating_list", list=list_addr)
 
-        result = await smart_update_list(list_addr, data_dir, list_subdir)
+        result = await update_list_with_retries(
+            list_addr, data_dir, list_subdir
+        )
         if result != 0:
             failed += 1
             logger.error("list_update_failed", list=list_addr)
@@ -521,7 +580,7 @@ def main() -> None:
         list_addr = args.list if args.list else DEFAULT_MAILING_LIST
         list_subdir = get_list_subdir(list_addr)
         exit_code = asyncio.run(
-            smart_update_list(list_addr, data_dir, list_subdir)
+            update_list_with_retries(list_addr, data_dir, list_subdir)
         )
 
     sys.exit(exit_code)

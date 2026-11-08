@@ -28,7 +28,7 @@ This starts:
 
 * Elasticsearch for storing and searching emails
 * Mail MCP server (Streamable HTTP on port 58080)
-* Scheduler for automatic hourly updates of dev@ and users@ lists
+* Scheduler for automatic updates of dev@ and users@ lists every 20 minutes
 
 === 2. Initial Data Retrieval
 
@@ -56,7 +56,7 @@ docker compose exec scheduler index-mbox --directory /app/data/users/ --list use
 ----
 
 TIP: Initial retrieval (~1.5GB total) takes time but only needs to be done once.
-The scheduler container automatically updates both lists' archives hourly.
+The scheduler container automatically updates both lists' archives every 20 minutes.
 
 === 3. Verify Services
 

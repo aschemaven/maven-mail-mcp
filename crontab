@@ -3,7 +3,9 @@
 # Copyright 2025 The Apache Software Foundation
 # Licensed under the Apache License, Version 2.0
 #
-# Update the current month's mbox files and re-index hourly
-# Runs at minute 0 of every hour
+# Update the current month's mbox files and re-index every 20 minutes.
+# A no-op run costs two stats API calls and two index counts per list, so a
+# tight raster is cheap; its point is that the index catches up quickly after
+# the host has been asleep, instead of waiting for the next full hour.
 # Updates all lists configured in MAIL_MCP_MAILING_LISTS
-0 * * * * /usr/local/bin/update-current-month --all
+*/20 * * * * /usr/local/bin/update-current-month --all

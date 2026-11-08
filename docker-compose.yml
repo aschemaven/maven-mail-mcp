@@ -110,7 +110,8 @@ services:
       start_period: 10s
 
   # Scheduler for periodic mbox updates
-  # Runs hourly to fetch the current month's mbox and re-index into Elasticsearch
+  # Runs every 20 minutes to fetch the current month's mbox and re-index into
+  # Elasticsearch
   scheduler:
     image: ghcr.io/support-and-care-labs/mail-mcp:latest
     build:
@@ -135,8 +136,31 @@ services:
     networks:
       - mail-mcp-network
     restart: unless-stopped
-    # Override default command to run supercronic scheduler
+    # Bound log growth: rotate at 10MB, keep 3 files (~30MB max).
+    # Note: json-file rotates by size, not by time (no calendar-based retention).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Override default command to run supercronic scheduler.
+    # Deliberately without -quiet: supercronic wraps the job's own output at
+    # info level, so -quiet hides the updater's error detail as well (it logs
+    # to stderr) and only supercronic's own "exit status 1" survives.
+    # Log growth is already bounded by the rotation configured above.
     command: ["/usr/local/bin/supercronic", "-json", "/app/crontab"]
+    # Health reflects whether the index is actually current, not whether the
+    # last run exited 0: skipped runs are normal when the host sleeps, while a
+    # lagging index is not. Invoked as a module so it also works against the
+    # mounted sources, without reinstalling the console scripts.
+    # retries x interval is the grace the updater gets to catch up; while the
+    # host sleeps the container is frozen and no check runs at all.
+    healthcheck:
+      test: ["CMD", "python", "-m", "mail_mcp.cli.check_staleness"]
+      interval: 10m
+      timeout: 60s
+      retries: 3
+      start_period: 2m
 
 volumes:
   es-data:

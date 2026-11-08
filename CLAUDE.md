@@ -57,7 +57,7 @@ poetry run update-current-month --all --data-dir ./data
 # Update a specific list
 poetry run update-current-month --list dev@maven.apache.org --data-dir ./data
 
-# This runs automatically every hour via the scheduler container
+# This runs automatically every 20 minutes via the scheduler container
 ```
 
 ### Script Details: retrieve-mbox (Python)
@@ -87,6 +87,16 @@ poetry run update-current-month --list dev@maven.apache.org --data-dir ./data
   - `MAIL_MCP_MAILING_LISTS`: Comma-separated list of mailing lists (default: dev@maven.apache.org)
 - **Location**: `src/mail_mcp/cli/update_current_month.py`
 
+### Script Details: check-staleness (Python)
+
+- **Purpose**: Reports whether the Elasticsearch index has fallen behind the upstream archives
+- **Use Case**: Health check for the scheduler container; a stale index surfaces as `unhealthy`
+- **Exit codes**: 0 if every configured list is current, 1 if any is stale
+- **Arguments**:
+  - `--threshold-minutes <N>` (optional): How long outstanding messages may sit unindexed before the index counts as stale (default: `MAIL_MCP_STALENESS_THRESHOLD_MINUTES`, 90)
+- **Note**: An unreachable stats API is deliberately *not* reported as stale - that is a network problem, not a lagging index
+- **Location**: `src/mail_mcp/cli/check_staleness.py`
+
 ### Docker Compose Services
 
 The `docker-compose.yml` defines the following services:
@@ -94,7 +104,7 @@ The `docker-compose.yml` defines the following services:
 - **elasticsearch**: Elasticsearch 8.11 for storing and searching email data
 - **kibana**: Kibana for data visualization (optional, profile: `analysis`)
 - **mail-mcp**: The MCP server (HTTP transport on port 58080)
-- **scheduler**: Runs hourly to fetch and re-index the current month's mbox for all configured lists (dev@ and users@)
+- **scheduler**: Runs every 20 minutes to fetch and re-index the current month's mbox for all configured lists (dev@ and users@). Its health check reports whether the index is actually current, so a stuck updater shows up as `unhealthy` in `docker ps`
 
 All services have `restart: unless-stopped` policy - they automatically restart when Docker restarts.
 
