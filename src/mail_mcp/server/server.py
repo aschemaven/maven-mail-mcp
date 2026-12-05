@@ -20,6 +20,7 @@
 
 import structlog
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -37,6 +38,65 @@ from mail_mcp.server.tools import (
 logger = structlog.get_logger(__name__)
 
 
+class StrictArgumentsFastMCP(FastMCP):
+    """
+    FastMCP variant that refuses arguments no tool declares.
+
+    The SDK derives each tool's argument model from the function signature and
+    registers the handler with `validate_input=False`, which its own comment
+    marks as kept "for backwards compatibility". Pydantic's default
+    `extra="ignore"` therefore applies and an argument the server does not know
+    is dropped without a word.
+
+    That silence is the dangerous part. A caller that misremembers a parameter
+    name gets a confident answer to a question it never asked - a `days_back`
+    window that was never applied reads as "no mail matched in that period"
+    rather than "that filter does not exist". Refusing the call costs one
+    round trip; a plausible wrong answer costs trust in every other answer.
+
+    The permitted names come from the published input schema via the public
+    `list_tools()`, so they cannot drift from what clients are told.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._known_arguments: dict[str, set[str]] | None = None
+
+    async def _permitted_arguments(self, name: str) -> set[str] | None:
+        """
+        Look up the argument names a tool declares.
+
+        Args:
+            name: Tool name as the caller addressed it
+
+        Returns:
+            The declared argument names, or None if they cannot be determined
+        """
+        if self._known_arguments is None:
+            self._known_arguments = {
+                tool.name: set((tool.inputSchema or {}).get("properties") or {})
+                for tool in await self.list_tools()
+            }
+        return self._known_arguments.get(name)
+
+    async def call_tool(self, name: str, arguments: dict):
+        permitted = await self._permitted_arguments(name)
+        # An unknown tool is the SDK's error to report, not ours.
+        if permitted is not None:
+            unexpected = sorted(set(arguments) - permitted)
+            if unexpected:
+                logger.warning(
+                    "tool_call_unknown_arguments",
+                    tool=name,
+                    unexpected=unexpected,
+                )
+                raise ToolError(
+                    f"Unknown argument(s) for {name}: {', '.join(unexpected)}. "
+                    f"Accepted arguments: {', '.join(sorted(permitted))}"
+                )
+        return await super().call_tool(name, arguments)
+
+
 def create_server() -> FastMCP:
     """
     Create and configure the MCP server for Maven mailing list archives.
@@ -44,8 +104,9 @@ def create_server() -> FastMCP:
     Returns:
         Configured FastMCP server instance
     """
-    # Create FastMCP server
-    mcp = FastMCP(
+    # Create FastMCP server. The strict subclass rejects undeclared
+    # arguments instead of silently discarding them.
+    mcp = StrictArgumentsFastMCP(
         name="maven-mail-mcp",
         instructions="""
         Maven Mailing List Archive Server
