@@ -17,6 +17,7 @@
 """Email message parser for extracting structured data from email messages."""
 
 import email
+import email.header
 import email.utils
 from dataclasses import dataclass
 from datetime import datetime
@@ -112,10 +113,51 @@ class EmailParser:
             return None, ""
 
         parsed = email.utils.parseaddr(address_string)
-        name = parsed[0] if parsed[0] else None
+        name = EmailParser.decode_mime_header(parsed[0]) or None if parsed[0] else None
         address = parsed[1] if parsed[1] else ""
 
         return name, address
+
+    @staticmethod
+    def decode_mime_header(value: str | None) -> str:
+        """
+        Decode RFC 2047 encoded words in a header value.
+
+        Headers carrying non-ASCII text arrive encoded, e.g.
+        `=?ISO-8859-1?Q?Re:_[VOTE]_Commit_Access_for_Herv=E9_Boutemy?=`.
+        Storing that verbatim does not just look wrong, it breaks search: the
+        words inside the encoded form are not indexed as words, so even the
+        plain ASCII parts of such a subject ("VOTE", "Re") become unfindable.
+
+        Args:
+            value: Raw header value, possibly containing encoded words
+
+        Returns:
+            The decoded text, or the input unchanged if it cannot be decoded
+        """
+        if not value:
+            return ""
+        if "=?" not in value:
+            # Nothing encoded; skip the parser and keep the value byte-exact.
+            return value
+        try:
+            parts = email.header.decode_header(value)
+        except Exception:
+            # A malformed header is worth keeping as-is rather than dropping.
+            return value
+
+        decoded: list[str] = []
+        for text, charset in parts:
+            if isinstance(text, bytes):
+                try:
+                    decoded.append(text.decode(charset or "utf-8", errors="replace"))
+                except LookupError:
+                    # Charset unknown to Python; utf-8 with replacement still
+                    # recovers the ASCII portion instead of losing the header.
+                    decoded.append(text.decode("utf-8", errors="replace"))
+            else:
+                decoded.append(text)
+        return "".join(decoded)
 
     @staticmethod
     def parse_address_list(address_string: str | None) -> list[str]:
@@ -296,7 +338,7 @@ class EmailParser:
         cc = self.parse_address_list(message.get("Cc"))
 
         # Extract subject
-        subject = message.get("Subject", "(No subject)")
+        subject = self.decode_mime_header(message.get("Subject")) or "(No subject)"
 
         # Extract body
         body_full = self.extract_body(message)
