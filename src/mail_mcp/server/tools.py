@@ -16,7 +16,7 @@
 
 """MCP tool implementations for Maven mailing list operations."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -42,6 +42,102 @@ def format_archive_url(source: dict) -> str | None:
     if archive_mid:
         return get_archive_url(archive_mid)
     return None
+
+
+# Accepted inputs for the date filters. Elasticsearch rounds a value whose
+# components are missing, so a bare month bounds the whole month and a bare day
+# bounds the whole day - for `lte` up to its last millisecond, which is why an
+# inclusive upper bound needs no +1 day here.
+_DATE_FORMATS = ("%Y-%m-%d", "%Y-%m")
+
+
+def validate_date(value: str, field: str) -> str | None:
+    """
+    Check a date filter argument, returning an error message or None.
+
+    Args:
+        value: The caller-supplied value
+        field: Argument name, used in the error message
+
+    Returns:
+        An error message if the value is unusable, None if it is fine
+    """
+    for fmt in _DATE_FORMATS:
+        try:
+            datetime.strptime(value, fmt)  # noqa: DTZ007 - bound, not an instant
+            return None
+        except ValueError:
+            continue
+    return f"Invalid {field} '{value}': expected YYYY-MM-DD, or YYYY-MM for a whole month"
+
+
+def build_date_filter(
+    from_date: str | None,
+    to_date: str | None,
+    days_back: int | None,
+) -> tuple[dict | None, str | None]:
+    """
+    Build the Elasticsearch range clause for the date filters.
+
+    Validating here keeps a malformed date from reaching Elasticsearch, which
+    answers with a raw `search_phase_execution_exception` that reads like a
+    server fault rather than a bad argument.
+
+    Args:
+        from_date: Inclusive lower bound, or None
+        to_date: Inclusive upper bound, or None
+        days_back: Relative window in days, or None
+
+    Returns:
+        A (clause, error) pair; at most one of the two is set
+    """
+    if days_back is not None:
+        # Rejected rather than merged: silently widening an absolute window to
+        # a relative one would answer a question the caller did not ask.
+        if from_date or to_date:
+            return None, (
+                "Cannot combine days_back with from_date/to_date - "
+                "use either the relative or the absolute window, not both"
+            )
+        if days_back < 1:
+            return None, f"Invalid days_back '{days_back}': must be 1 or greater"
+        start = datetime.now(UTC) - timedelta(days=days_back)
+        return {"range": {"date": {"gte": start.date().isoformat()}}}, None
+
+    if not (from_date or to_date):
+        return None, None
+
+    date_range: dict[str, Any] = {}
+    for value, field, bound in (
+        (from_date, "from_date", "gte"),
+        (to_date, "to_date", "lte"),
+    ):
+        if value:
+            error = validate_date(value, field)
+            if error:
+                return None, error
+            date_range[bound] = value
+    return {"range": {"date": date_range}}, None
+
+
+def format_total(total: dict) -> str:
+    """
+    Render a hit count without overstating it.
+
+    Elasticsearch stops counting at 10000 by default and then reports the total
+    as a lower bound, so printing the bare number claims an exact count the
+    search never established.
+
+    Args:
+        total: The `hits.total` object from an Elasticsearch response
+
+    Returns:
+        The count as text, marked as a lower bound where it is one
+    """
+    value = total.get("value", 0)
+    if total.get("relation") == "gte":
+        return f"more than {value}"
+    return str(value)
 
 
 async def resolve_archive_url(
@@ -189,6 +285,7 @@ async def search_emails(
     from_address: str | None = None,
     from_date: str | None = None,
     to_date: str | None = None,
+    days_back: int | None = None,
     has_jira: bool | None = None,
     has_vote: bool | None = None,
     size: int = 10,
@@ -203,6 +300,8 @@ async def search_emails(
         from_address: Filter by sender email address (partial match supported)
         from_date: Start date filter (ISO format: YYYY-MM-DD)
         to_date: End date filter (ISO format: YYYY-MM-DD)
+        days_back: Relative window: only mail from the last N days. Mutually
+            exclusive with from_date/to_date
         has_jira: Filter for emails with JIRA references
         has_vote: Filter for emails with votes
         size: Maximum number of results (default: 10, max: 100)
@@ -219,6 +318,7 @@ async def search_emails(
         from_address=from_address,
         from_date=from_date,
         to_date=to_date,
+        days_back=days_back,
         has_jira=has_jira,
         has_vote=has_vote,
         size=size,
@@ -247,13 +347,11 @@ async def search_emails(
         })
 
     # Date range filter
-    if from_date or to_date:
-        date_range: dict[str, Any] = {}
-        if from_date:
-            date_range["gte"] = from_date
-        if to_date:
-            date_range["lte"] = to_date
-        must_conditions.append({"range": {"date": date_range}})
+    date_filter, date_error = build_date_filter(from_date, to_date, days_back)
+    if date_error:
+        return f"Error: {date_error}"
+    if date_filter:
+        must_conditions.append(date_filter)
 
     # JIRA filter
     if has_jira is not None:
@@ -294,12 +392,12 @@ async def search_emails(
 
     # Format results
     hits = results.get("hits", {}).get("hits", [])
-    total = results.get("hits", {}).get("total", {}).get("value", 0)
+    total = results.get("hits", {}).get("total", {})
 
     if not hits:
         return f"No results found for query: {query}"
 
-    output = [f"Found {total} results (showing {len(hits)}):\n"]
+    output = [f"Found {format_total(total)} results (showing {len(hits)}):\n"]
 
     for i, hit in enumerate(hits, 1):
         source = hit["_source"]
@@ -546,6 +644,7 @@ async def search_by_contributor(
     list_name: str = "dev@maven.apache.org",
     from_date: str | None = None,
     to_date: str | None = None,
+    days_back: int | None = None,
     size: int = 20,
 ) -> str:
     """
@@ -556,6 +655,8 @@ async def search_by_contributor(
         list_name: Mailing list name (default: dev@maven.apache.org)
         from_date: Start date filter (ISO format: YYYY-MM-DD)
         to_date: End date filter (ISO format: YYYY-MM-DD)
+        days_back: Relative window: only mail from the last N days. Mutually
+            exclusive with from_date/to_date
         size: Maximum number of results (default: 20)
 
     Returns:
@@ -567,6 +668,7 @@ async def search_by_contributor(
         list_name=list_name,
         from_date=from_date,
         to_date=to_date,
+        days_back=days_back,
         size=size,
     )
 
@@ -591,13 +693,11 @@ async def search_by_contributor(
     })
 
     # Date range filter
-    if from_date or to_date:
-        date_range: dict[str, Any] = {}
-        if from_date:
-            date_range["gte"] = from_date
-        if to_date:
-            date_range["lte"] = to_date
-        must_conditions.append({"range": {"date": date_range}})
+    date_filter, date_error = build_date_filter(from_date, to_date, days_back)
+    if date_error:
+        return f"Error: {date_error}"
+    if date_filter:
+        must_conditions.append(date_filter)
 
     # Build Elasticsearch query (just the query part)
     query = {"bool": {"must": must_conditions}}
@@ -617,12 +717,12 @@ async def search_by_contributor(
         return f"Error searching for contributor: {e}"
 
     hits = results.get("hits", {}).get("hits", [])
-    total = results.get("hits", {}).get("total", {}).get("value", 0)
+    total = results.get("hits", {}).get("total", {})
 
     if not hits:
         return f"No emails found from contributor: {contributor}"
 
-    output = [f"Found {total} emails from {contributor} (showing {len(hits)}):\n"]
+    output = [f"Found {format_total(total)} emails from {contributor} (showing {len(hits)}):\n"]
 
     for i, hit in enumerate(hits, 1):
         source = hit["_source"]
@@ -707,7 +807,7 @@ async def find_references(
         return f"Error searching references: {e}"
 
     hits = results.get("hits", {}).get("hits", [])
-    total = results.get("hits", {}).get("total", {}).get("value", 0)
+    total = results.get("hits", {}).get("total", {})
 
     if not hits:
         return f"No emails found referencing {reference}"

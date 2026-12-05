@@ -217,6 +217,74 @@ class TestSearchEmails:
         assert "Found" in result
         # Only the vote emails from Oct 15 should match
         assert "Release Maven 4.0.0" in result
+        # ... and the mail outside the window must be absent. Asserting only
+        # the positive half would pass even if the filter were dropped
+        # entirely, which is exactly how a silently ignored window hides.
+        assert "NullPointerException" not in result
+        assert "build improvements" not in result
+
+    @pytest.mark.asyncio
+    async def test_search_date_range_upper_bound_is_inclusive(
+        self, indexed_test_data, mock_es_client
+    ):
+        """A date-only upper bound covers that whole day, not just midnight."""
+        result = await tools.search_emails(
+            query="Maven",
+            list_name=indexed_test_data["list_name"],
+            from_date="2024-10-15",
+            to_date="2024-10-15",
+            size=10,
+        )
+
+        # Both Oct 15 mails are at 10:00 and 12:00; a bound read as midnight
+        # would drop them.
+        assert "Release Maven 4.0.0" in result
+        assert "NullPointerException" not in result
+
+    @pytest.mark.asyncio
+    async def test_search_days_back_constrains_results(
+        self, indexed_test_data, mock_es_client
+    ):
+        """days_back is honored, not silently ignored."""
+        result = await tools.search_emails(
+            query="Maven",
+            list_name=indexed_test_data["list_name"],
+            days_back=7,
+            size=10,
+        )
+
+        # The fixture mail is from 2024; a 7-day window cannot contain it.
+        assert "No results found" in result
+
+    @pytest.mark.asyncio
+    async def test_search_days_back_conflicts_with_absolute_window(
+        self, indexed_test_data, mock_es_client
+    ):
+        """Mixing the relative and absolute window is refused, not guessed."""
+        result = await tools.search_emails(
+            query="Maven",
+            list_name=indexed_test_data["list_name"],
+            from_date="2024-10-01",
+            days_back=7,
+            size=10,
+        )
+
+        assert "Cannot combine days_back" in result
+
+    @pytest.mark.asyncio
+    async def test_search_rejects_malformed_date(
+        self, indexed_test_data, mock_es_client
+    ):
+        """A bad date yields a usable message, not an Elasticsearch 400."""
+        result = await tools.search_emails(
+            query="Maven",
+            list_name=indexed_test_data["list_name"],
+            from_date="01.10.2024",
+            size=10,
+        )
+
+        assert "Invalid from_date" in result
+        assert "BadRequestError" not in result
 
     @pytest.mark.asyncio
     async def test_search_with_from_address_filter(self, indexed_test_data, mock_es_client):
