@@ -19,6 +19,7 @@
 import email
 import email.header
 import email.utils
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import Message
@@ -321,7 +322,14 @@ class EmailParser:
                 # Fallback for malformed messages that can't be converted to string
                 # (e.g., broken Header objects, non-ASCII encoding issues)
                 msg_str = str(message.get("Subject", "")) + str(message.get("Date", ""))
-            message_id = f"<no-message-id-{hash(msg_str)}>"
+            # A stable digest, deliberately not hash(): Python randomizes
+            # string hashing per process, so the same message was given a new
+            # id on every indexing run. Since the id is also the Elasticsearch
+            # document id, each run inserted another copy instead of updating
+            # the document it had written before - mail without a Message-ID
+            # header accumulated up to ten duplicates.
+            digest = hashlib.sha256(msg_str.encode("utf-8", errors="replace")).hexdigest()
+            message_id = f"<no-message-id-{digest[:32]}>"
             logger.warning("missing_message_id", generated_id=message_id)
 
         # Extract In-Reply-To
